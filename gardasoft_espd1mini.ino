@@ -26,10 +26,22 @@ char cc320_hw[16]      = "---"; // Donanim versiyonu (orn: HW001)
 char cc320_sw[16]      = "---"; // Yazilim versiyonu (orn: V026)
 int  encoderMode       = 0;   // RE0=Kapali, RE1=TekFaz, RE2=Quadrature
 char triggerPeriodStr[16] = "---";  // Dahili tetik periyodu (ST ilk satiri)
-int  aticiChIdx        = 0;         // Atici secili cikis kanali (0..7 => OP1..OP8)
-int  isikChIdx         = 1;         // Isik secili cikis kanali (0..7 => OP1..OP8)
-int  kameraChIdx       = 2;         // Kamera secili cikis kanali (0..7 => OP1..OP8)
-int  sensorIpNum       = 1;         // Tetik sensoru girisi (1..8 => IP1..IP8)
+// Kontrol menusundeki cihaz listesi (Ekle / Sil ile yonetilir, LittleFS'te saklanir)
+#define MAX_DEVICES 12
+#define DEV_ATICI   0
+#define DEV_ISIK    1
+#define DEV_KAMERA  2
+#define DEV_SENSOR  3
+const char* devTypeNames[4] = {"ATICI", "ISIK", "KAMERA", "SENSOR"};
+
+struct Device {
+  uint8_t type;  // DEV_ATICI / DEV_ISIK / DEV_KAMERA / DEV_SENSOR
+  uint8_t num;   // Ayni turden kacinci (1 = isimsiz, 2 = "ATICI 2" ...)
+  int     ch;    // Cikislarda OP indeksi (0..7), sensorde IP numarasi (1..8)
+};
+
+Device devices[MAX_DEVICES];
+int    deviceCount = 0;
 
 char cc320_ip[16]      = "192.168.1.100";
 char ip_history[3][16] = {"", "", ""};
@@ -60,48 +72,119 @@ void addToHistory(const char* ip) {
   strlcpy(ip_history[0], ip, 16);
 }
 
+void setDefaultDevices(int aticiCh, int isikCh, int kameraCh, int sensorIp) {
+  deviceCount = 0;
+  devices[deviceCount++] = { DEV_ATICI,  1, aticiCh  };
+  devices[deviceCount++] = { DEV_ISIK,   1, isikCh   };
+  devices[deviceCount++] = { DEV_KAMERA, 1, kameraCh };
+  devices[deviceCount++] = { DEV_SENSOR, 1, sensorIp };
+}
+
 void saveConfig() {
-  StaticJsonDocument<384> doc;
-  doc["cc320_ip"]  = cc320_ip;
-  doc["atici_ch"]  = aticiChIdx;
-  doc["isik_ch"]   = isikChIdx;
-  doc["kamera_ch"] = kameraChIdx;
-  doc["sensor_ip"] = sensorIpNum;
+  DynamicJsonDocument doc(1536);
+  doc["cc320_ip"] = cc320_ip;
   JsonArray hist = doc.createNestedArray("history");
   for (int i = 0; i < 3; i++) {
     if (strlen(ip_history[i]) > 0) hist.add(ip_history[i]);
   }
+  JsonArray devs = doc.createNestedArray("devices");
+  for (int i = 0; i < deviceCount; i++) {
+    JsonArray d = devs.createNestedArray();
+    d.add(devices[i].type);
+    d.add(devices[i].num);
+    d.add(devices[i].ch);
+  }
   File f = LittleFS.open("/config.json", "w");
-  if (f) { 
-    serializeJson(doc, f); 
-    f.close(); 
+  if (f) {
+    serializeJson(doc, f);
+    f.close();
     Serial.println("Config kaydedildi.");
   }
 }
 
 void loadConfig() {
+  setDefaultDevices(0, 1, 2, 1);
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r");
   if (!f) return;
-  StaticJsonDocument<384> doc;
+  DynamicJsonDocument doc(1536);
   if (!deserializeJson(doc, f)) {
     strlcpy(cc320_ip, doc["cc320_ip"] | "192.168.1.100", sizeof(cc320_ip));
-    int savedAtici  = doc["atici_ch"]  | 0;
-    int savedIsik   = doc["isik_ch"]   | 1;
-    int savedKamera = doc["kamera_ch"] | 2;
-    int savedSensor = doc["sensor_ip"] | 1;
-    if (savedAtici  >= 0 && savedAtici  < 8) aticiChIdx  = savedAtici;
-    if (savedIsik   >= 0 && savedIsik   < 8) isikChIdx   = savedIsik;
-    if (savedKamera >= 0 && savedKamera < 8) kameraChIdx = savedKamera;
-    if (savedSensor >= 1 && savedSensor <= 8) sensorIpNum = savedSensor;
+
     JsonArray hist = doc["history"].as<JsonArray>();
     int idx = 0;
     for (JsonVariant v : hist) {
       if (idx >= 3) break;
       strlcpy(ip_history[idx++], v.as<const char*>(), 16);
     }
+                        
+    if (doc.containsKey("devices")) {
+      deviceCount = 0;
+      for (JsonArray d : doc["devices"].as<JsonArray>()) {
+        if (deviceCount >= MAX_DEVICES) break;
+        int type = d[0] | 0;
+        int num  = d[1] | 1;
+        int ch   = d[2] | 0;
+        if (type < 0 || type > 3) continue;
+        if (type == DEV_SENSOR) { if (ch < 1 || ch > 8) ch = 1; }
+        else                    { if (ch < 0 || ch > 7) ch = 0; }
+        devices[deviceCount++] = { (uint8_t)type, (uint8_t)num, ch };
+      }
+    } else {
+      // Eski surum ayarlarindan tasima (atici_ch, isik_ch, kamera_ch, sensor_ip)
+      int a = doc["atici_ch"]  | 0;
+      int i = doc["isik_ch"]   | 1;
+      int k = doc["kamera_ch"] | 2;
+      int s = doc["sensor_ip"] | 1;
+      setDefaultDevices((a >= 0 && a < 8) ? a : 0,
+                        (i >= 0 && i < 8) ? i : 1,
+                        (k >= 0 && k < 8) ? k : 2,
+                        (s >= 1 && s <= 8) ? s : 1);
+    }
   }
   f.close();
+}
+
+//  Cihaz Listesi Yardimcilari
+String deviceName(int idx) {
+  String s = devTypeNames[devices[idx].type];
+  if (devices[idx].num > 1) s += " " + String(devices[idx].num);
+  return s;
+}
+
+String deviceRowText(int idx) {
+  String s = deviceName(idx);
+  if (devices[idx].type == DEV_SENSOR) s += " (IP" + String(devices[idx].ch) + ")";
+  else                                 s += " (OP" + String(devices[idx].ch + 1) + ")";
+  return s;
+}
+
+// Ayni turde kullanilmayan en kucuk numara (silinen bosluklari doldurur)
+int nextDeviceNum(int type) {
+  for (int n = 1; n <= MAX_DEVICES; n++) {
+    bool used = false;
+    for (int i = 0; i < deviceCount; i++) {
+      if (devices[i].type == type && devices[i].num == n) { used = true; break; }
+    }
+    if (!used) return n;
+  }
+  return 1;
+}
+
+// Yeni cihaz icin bos kanal oner (cikislar OP, sensorler IP)
+int suggestChannel(int type) {
+  bool isSensor = (type == DEV_SENSOR);
+  int first = isSensor ? 1 : 0;
+  int last  = isSensor ? 8 : 7;
+  for (int c = first; c <= last; c++) {
+    bool used = false;
+    for (int i = 0; i < deviceCount; i++) {
+      bool otherSensor = (devices[i].type == DEV_SENSOR);
+      if (otherSensor == isSensor && devices[i].ch == c) { used = true; break; }
+    }
+    if (!used) return c;
+  }
+  return first;
 }
 
 //  Keypad (Debounce & Sekmesiz) 
@@ -271,7 +354,9 @@ void drawStatusIcons() {
 void drawHeader(const char* title, int lineY) {
   u8g2.setFont(u8g2_font_7x13B_tr);
   int textY = (lineY <= 12) ? 10 : (lineY - 2);
-  u8g2.drawStr(2, textY, title);
+  String tStr = String(title);
+  if (tStr.length() > 13) tStr = tStr.substring(0, 13);
+  u8g2.drawStr(2, textY, tStr.c_str());
   refreshStatusCache(false);
   drawStatusIcons();
   u8g2.drawHLine(0, lineY, 128);
@@ -962,33 +1047,48 @@ void changeEncoderScreen() {
   }
 }
 
-//  Genel Ayarlar Ekrani (Encoder + Dahili Tetik Periyodu)
+// Ileri bildirimler (Genel Ayarlar icinden Cihaz Ekle / Sil cagrilari icin)
+int  addDeviceScreen();
+void deleteDeviceScreen();
+void openDevice(int idx);
+
+//  Genel Ayarlar Ekrani (Encoder + Tetik Periyodu + Cihaz Ekle/Sil)
 void generalSettingsScreen() {
   const char* reShort[3] = {"Kapali", "TekFaz", "Quad"};
+  const int total = 5;
   int sel = 0;
+  int top = 0;
   bool needRedraw = true;
 
   while (true) {
     if (needRedraw) {
+      if (sel < top) top = sel;
+      if (sel >= top + 3) top = sel - 2;
+      if (top < 0) top = 0;
+
       int reIdx = (encoderMode >= 0 && encoderMode <= 2) ? encoderMode : 0;
-      String rows[3];
+      String rows[5];
       rows[0] = String("Encoder: ") + reShort[reIdx];
       rows[1] = String("Tetik Per: ") + shortVal(triggerPeriodStr);
       rows[2] = "Encoder Sayac";
+      rows[3] = "+ Cihaz Ekle";
+      rows[4] = "- Cihaz Sil";
 
       u8g2.clearBuffer();
       drawHeader("GENEL AYARLAR");
 
       u8g2.setFont(u8g2_font_6x10_tr);
       for (int i = 0; i < 3; i++) {
+        int idx = top + i;
+        if (idx >= total) break;
         int y = 25 + (i * 13);
-        if (i == sel) {
+        if (idx == sel) {
           u8g2.drawBox(0, y - 10, 128, 12);
           u8g2.setDrawColor(0);
-          u8g2.drawStr(4, y, rows[i].c_str());
+          u8g2.drawStr(4, y, rows[idx].c_str());
           u8g2.setDrawColor(1);
         } else {
-          u8g2.drawStr(4, y, rows[i].c_str());
+          u8g2.drawStr(4, y, rows[idx].c_str());
         }
       }
 
@@ -1002,10 +1102,10 @@ void generalSettingsScreen() {
 
     char k = readKey();
     if (k == '2') {
-      sel = (sel - 1 + 3) % 3;
+      sel = (sel - 1 + total) % total;
       needRedraw = true;
     } else if (k == '8') {
-      sel = (sel + 1) % 3;
+      sel = (sel + 1) % total;
       needRedraw = true;
     } else if (k == '*') {
       return;
@@ -1028,8 +1128,15 @@ void generalSettingsScreen() {
             delay(1200);
           }
         }
-      } else {
+      } else if (sel == 2) {
         encoderCounterScreen();
+      } else if (sel == 3) {
+        int newIdx = addDeviceScreen();
+        if (newIdx >= 0) {
+          openDevice(newIdx); // Eklenen cihazin kanalini hemen ayarla
+        }
+      } else if (sel == 4) {
+        deleteDeviceScreen();
       }
       needRedraw = true;
     }
@@ -1049,7 +1156,7 @@ void selectOpChannelScreen(const char* devName, int& chIdx) {
       if (sel >= top + 3) top = sel - 2;
 
       u8g2.clearBuffer();
-      String header = String(devName) + " KANAL";
+      String header = "OP KANAL SEC";
       drawHeader(header.c_str());
 
       u8g2.setFont(u8g2_font_6x10_tr);
@@ -1211,7 +1318,7 @@ void outputDeviceScreen(const char* devName, int& chIdx) {
       rows[4] = "Test Et";
 
       u8g2.clearBuffer();
-      String header = String(devName) + " (OP" + String(chIdx + 1) + ")";
+      String header = String(devName) + " OP" + String(chIdx + 1);
       drawHeader(header.c_str());
 
       u8g2.setFont(u8g2_font_6x10_tr);
@@ -1345,8 +1452,8 @@ int readInputState(int ipNum) {
 }
 
 //  Tetik Sensoru IP Girisi Secimi (IP1 - IP8)
-void selectIpInputScreen() {
-  int sel = sensorIpNum - 1;
+void selectIpInputScreen(int& ipNum) {
+  int sel = ipNum - 1;
   int top = 0;
   bool needRedraw = true;
 
@@ -1394,7 +1501,7 @@ void selectIpInputScreen() {
     } else if (k == '*') {
       return;
     } else if (k == '#') {
-      sensorIpNum = sel + 1;
+      ipNum = sel + 1;
       saveConfig();
       return;
     }
@@ -1472,7 +1579,7 @@ void sensorLiveScreen(int ipNum) {
 }
 
 //  Tetik Sensoru Ekrani (IP1 - IP8)
-void tetikSensorScreen() {
+void tetikSensorScreen(const char* devName, int& ipNum) {
   const int total = 3; // 0: Giris, 1: Canli Durum, 2: Test Tetigi
   int sel = 0;
   bool needRedraw = true;
@@ -1480,12 +1587,12 @@ void tetikSensorScreen() {
   while (true) {
     if (needRedraw) {
       String rows[3];
-      rows[0] = "Giris: IP" + String(sensorIpNum);
+      rows[0] = "Giris: IP" + String(ipNum);
       rows[1] = "Canli Durum";
       rows[2] = "Test Tetigi";
 
       u8g2.clearBuffer();
-      String header = "SENSOR (IP" + String(sensorIpNum) + ")";
+      String header = String(devName) + " IP" + String(ipNum);
       drawHeader(header.c_str());
 
       u8g2.setFont(u8g2_font_6x10_tr);
@@ -1519,9 +1626,9 @@ void tetikSensorScreen() {
     } else if (k == '*') {
       return;
     } else if (k == '0' || (k == '#' && sel == 2)) {
-      drawStatus("SENSOR TEST!", ("IP" + String(sensorIpNum) + " Tetik...").c_str());
-      if (sendCC320Command("MP" + String(sensorIpNum))) {
-        drawStatus("SENSOR TEST!", ("IP" + String(sensorIpNum) + " Atildi! [OK]").c_str());
+      drawStatus("SENSOR TEST!", ("IP" + String(ipNum) + " Tetik...").c_str());
+      if (sendCC320Command("MP" + String(ipNum))) {
+        drawStatus("SENSOR TEST!", ("IP" + String(ipNum) + " Atildi! [OK]").c_str());
       } else {
         drawStatus("Hata!", "Tetik gonderilemedi");
       }
@@ -1529,9 +1636,9 @@ void tetikSensorScreen() {
       needRedraw = true;
     } else if (k == '#') {
       if (sel == 0) {
-        selectIpInputScreen();
+        selectIpInputScreen(ipNum);
       } else if (sel == 1) {
-        sensorLiveScreen(sensorIpNum);
+        sensorLiveScreen(ipNum);
       }
       needRedraw = true;
     }
@@ -1539,16 +1646,10 @@ void tetikSensorScreen() {
   }
 }
 
-//  2. EKRAN: Ana Kontrol Sekmeleri
-void mainTabsScreen() {
-  const char* tabs[] = {
-    "GENEL AYARLAR",
-    "ATICI",
-    "ISIK",
-    "KAMERA",
-    "TETIK SENSORU"
-  };
-  const int total = 5;
+//  Cihaz Ekle Ekrani: tur sec, otomatik numaralandir (ATICI, ATICI 2 ...)
+// Donus: eklenen cihazin indeksi, iptal veya hata ise -1
+int addDeviceScreen() {
+  const char* typeLabels[4] = {"ATICI", "ISIK", "KAMERA", "TETIK SENSORU"};
   int sel = 0;
   int top = 0;
   bool needRedraw = true;
@@ -1559,6 +1660,178 @@ void mainTabsScreen() {
       if (sel >= top + 3) top = sel - 2;
 
       u8g2.clearBuffer();
+      drawHeader("CIHAZ EKLE");
+
+      u8g2.setFont(u8g2_font_6x10_tr);
+      for (int i = 0; i < 3; i++) {
+        int idx = top + i;
+        if (idx >= 4) break;
+        int y = 25 + (i * 13);
+        if (idx == sel) {
+          u8g2.drawBox(0, y - 10, 128, 12);
+          u8g2.setDrawColor(0);
+          u8g2.drawStr(4, y, typeLabels[idx]);
+          u8g2.setDrawColor(1);
+        } else {
+          u8g2.drawStr(4, y, typeLabels[idx]);
+        }
+      }
+
+      u8g2.setFont(u8g2_font_4x6_tr);
+      u8g2.drawStr(2, 63, "2:^ 8:v #:Ekle *:Iptal");
+      u8g2.sendBuffer();
+      needRedraw = false;
+    } else {
+      updateStatusCorner();
+    }
+
+    char k = readKey();
+    if (k == '2') {
+      sel = (sel - 1 + 4) % 4;
+      needRedraw = true;
+    } else if (k == '8') {
+      sel = (sel + 1) % 4;
+      needRedraw = true;
+    } else if (k == '*') {
+      return -1;
+    } else if (k == '#') {
+      if (deviceCount >= MAX_DEVICES) {
+        drawStatus("Liste Dolu!", ("En fazla " + String(MAX_DEVICES) + " cihaz").c_str(), true);
+        delay(1500);
+        needRedraw = true;
+        continue;
+      }
+      int idx = deviceCount;
+      devices[idx].type = sel;
+      devices[idx].num  = nextDeviceNum(sel);
+      devices[idx].ch   = suggestChannel(sel);
+      deviceCount++;
+      saveConfig();
+      if (sel != DEV_SENSOR) refreshChannel(devices[idx].ch + 1);
+
+      drawStatus((deviceName(idx) + " Eklendi").c_str(), "Kanali secin...");
+      delay(900);
+      return idx;
+    }
+    delay(15);
+  }
+}
+
+//  Silme Onay Ekrani
+bool confirmScreen(const String& line1) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_ncenB08_tr);
+  u8g2.drawFrame(0, 0, 128, 64);
+  u8g2.drawStr(8, 20, line1.c_str());
+  u8g2.drawStr(8, 36, "silinsin mi?");
+  u8g2.setFont(u8g2_font_4x6_tr);
+  u8g2.drawStr(8, 56, "#:Evet   *:Hayir");
+  u8g2.sendBuffer();
+
+  while (true) {
+    heartbeat();
+    char k = readKey();
+    if (k == '#') return true;
+    if (k == '*') return false;
+    delay(15);
+  }
+}
+
+//  Cihaz Sil Ekrani: mevcut cihazlar listelenir, secilen silinir
+void deleteDeviceScreen() {
+  int sel = 0;
+  int top = 0;
+  bool needRedraw = true;
+
+  while (true) {
+    if (deviceCount == 0) {
+      drawStatus("Silinecek cihaz", "yok!", true);
+      delay(1200);
+      return;
+    }
+    if (sel >= deviceCount) sel = deviceCount - 1;
+
+    if (needRedraw) {
+      if (sel < top) top = sel;
+      if (sel >= top + 3) top = sel - 2;
+      if (top < 0) top = 0;
+
+      u8g2.clearBuffer();
+      drawHeader("CIHAZ SIL");
+
+      u8g2.setFont(u8g2_font_6x10_tr);
+      for (int i = 0; i < 3; i++) {
+        int idx = top + i;
+        if (idx >= deviceCount) break;
+        int y = 25 + (i * 13);
+        String row = deviceRowText(idx);
+        if (idx == sel) {
+          u8g2.drawBox(0, y - 10, 128, 12);
+          u8g2.setDrawColor(0);
+          u8g2.drawStr(4, y, row.c_str());
+          u8g2.setDrawColor(1);
+        } else {
+          u8g2.drawStr(4, y, row.c_str());
+        }
+      }
+
+      u8g2.setFont(u8g2_font_4x6_tr);
+      u8g2.drawStr(2, 63, "2:^ 8:v #:Sil *:Geri");
+      u8g2.sendBuffer();
+      needRedraw = false;
+    } else {
+      updateStatusCorner();
+    }
+
+    char k = readKey();
+    if (k == '2') {
+      sel = (sel - 1 + deviceCount) % deviceCount;
+      needRedraw = true;
+    } else if (k == '8') {
+      sel = (sel + 1) % deviceCount;
+      needRedraw = true;
+    } else if (k == '*') {
+      return;
+    } else if (k == '#') {
+      String name = deviceName(sel);
+      if (confirmScreen(name)) {
+        for (int i = sel; i < deviceCount - 1; i++) devices[i] = devices[i + 1];
+        deviceCount--;
+        saveConfig();
+        drawStatus(name.c_str(), "Silindi!");
+        delay(800);
+      }
+      needRedraw = true;
+    }
+    delay(15);
+  }
+}
+
+//  Cihaz Ekranini Ac (cikislar: outputDeviceScreen, sensor: tetikSensorScreen)
+void openDevice(int idx) {
+  if (idx < 0 || idx >= deviceCount) return;
+  String name = deviceName(idx);
+  if (devices[idx].type == DEV_SENSOR) tetikSensorScreen(name.c_str(), devices[idx].ch);
+  else                                 outputDeviceScreen(name.c_str(), devices[idx].ch);
+}
+
+//  2. EKRAN: Ana Kontrol Menusu (Genel Ayarlar + Cihazlar)
+void mainTabsScreen() {
+  const int fixedRows = 1;   // 0: GENEL AYARLAR, 1+: Cihazlar
+  int sel = 0;
+  int top = 0;
+  bool needRedraw = true;
+
+  while (true) {
+    int total = fixedRows + deviceCount;
+    if (sel >= total) sel = total - 1;
+
+    if (needRedraw) {
+      if (sel < top) top = sel;
+      if (sel >= top + 3) top = sel - 2;
+      if (top < 0) top = 0;
+
+      u8g2.clearBuffer();
       drawHeader("KONTROL MENU");
 
       u8g2.setFont(u8g2_font_6x10_tr);
@@ -1566,14 +1839,16 @@ void mainTabsScreen() {
         int idx = top + i;
         if (idx >= total) break;
 
+        String row = (idx == 0) ? String("GENEL AYARLAR") : deviceRowText(idx - fixedRows);
+
         int y = 25 + (i * 13);
         if (idx == sel) {
           u8g2.drawBox(0, y - 10, 128, 12);
           u8g2.setDrawColor(0);
-          u8g2.drawStr(4, y, tabs[idx]);
+          u8g2.drawStr(4, y, row.c_str());
           u8g2.setDrawColor(1);
         } else {
-          u8g2.drawStr(4, y, tabs[idx]);
+          u8g2.drawStr(4, y, row.c_str());
         }
       }
 
@@ -1593,11 +1868,11 @@ void mainTabsScreen() {
       sel = (sel + 1) % total;
       needRedraw = true;
     } else if (k == '#') {
-      if      (sel == 0) generalSettingsScreen();
-      else if (sel == 1) outputDeviceScreen("ATICI", aticiChIdx);
-      else if (sel == 2) outputDeviceScreen("ISIK", isikChIdx);
-      else if (sel == 3) outputDeviceScreen("KAMERA", kameraChIdx);
-      else if (sel == 4) tetikSensorScreen();
+      if (sel == 0) {
+        generalSettingsScreen();
+      } else {
+        openDevice(sel - fixedRows);
+      }
       needRedraw = true;
     } else if (k == '*') {
       return;
